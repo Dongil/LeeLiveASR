@@ -1,0 +1,11 @@
+python-dotenv
+uvicorn[standard]
+fastapi
+deepl
+google-cloud-translate
+noisereduce
+aiohttp
+faster-whisper
+kss
+google.generativeai
+#torch torchaudio --index-url https://download.pytorch.org/whl/cu121
