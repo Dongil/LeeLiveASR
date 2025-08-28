@@ -1,4 +1,4 @@
-# 버전 29-3 (initial_prompt 중복 전달 오류 수정)
+# main.py 버전 29-3 (initial_prompt 중복 전달 오류 수정)
 import asyncio
 import json
 import os

@@ -1,4 +1,4 @@
-# main.py 버전 29 (NameError 수정 최종) - 누락된 함수 정의를 복원한 최종 안정 버전
+# main.py 버전 29-3 (initial_prompt 중복 전달 오류 수정)
 import asyncio
 import json
 import os
@@ -173,7 +173,13 @@ else: logging.info(f"사용 가능한 번역 엔진: {list(TRANSLATORS.keys())}"
 CONFIG_PATH = "config.json"
 USER_CONFIG_DIR = "user_configs"
 os.makedirs(USER_CONFIG_DIR, exist_ok=True)
-DEFAULT_CONFIG = { "whisper": { "language": "ko", "task": "transcribe", "temperature": 0.0, "condition_on_previous_text": True, "no_repeat_ngram_size": 3, "repetition_penalty": 1.2, "log_prob_threshold": -0.6, "compression_ratio_threshold": 1.6, "beam_size": 5, "best_of": 1, "no_speech_threshold": 0.6, "initial_prompt": None }, "vad": { "engine": "silero", "threshold_on": 0.28, "threshold_off": 0.25, "window_ms": 400, "pre_speech_ms": 280, "min_speech_ms": 120, "max_silence_ms": 800, "trail_pad_ms": 160, "max_segment_sec": 12, "buffer_flush_length": 30, "flush_timeout": 1.4 }, "model": { "name": "large-v3", "device": "cuda", "compute_type": "float16" }, "translation": { "engine": "papago" if "papago" in TRANSLATORS else next(iter(TRANSLATORS.keys()), None), "target_langs": ["en", "ja", "zh"] }, "processing": { "use_kss": True } }
+DEFAULT_CONFIG = {
+    "whisper": { "language": "ko", "task": "transcribe", "temperature": 0.0, "condition_on_previous_text": True, "no_repeat_ngram_size": 3, "repetition_penalty": 1.2, "log_prob_threshold": -0.6, "compression_ratio_threshold": 1.6, "beam_size": 5, "best_of": 1, "no_speech_threshold": 0.6, "initial_prompt": None },
+    "vad": { "engine": "silero", "threshold_on": 0.28, "threshold_off": 0.25, "window_ms": 400, "pre_speech_ms": 280, "min_speech_ms": 120, "max_silence_ms": 800, "trail_pad_ms": 160, "max_segment_sec": 12, "buffer_flush_length": 30, "flush_timeout": 1.4 },
+    "model": { "name": "large-v3", "device": "cuda", "compute_type": "float16" },
+    "translation": { "engine": "papago" if "papago" in TRANSLATORS else next(iter(TRANSLATORS.keys()), None), "target_langs": ["en", "ja", "zh"] },
+    "processing": { "use_kss": True }
+}
 def deep_update(d, u):
     for k, v in u.items():
         if isinstance(v, dict) and isinstance(d.get(k), dict): deep_update(d[k], v)
@@ -278,30 +284,37 @@ async def ws_handler(request: web.Request):
     GEMINI_CONTEXT_MAX_LENGTH = 10
     gemini_context_history = deque(maxlen=GEMINI_CONTEXT_MAX_LENGTH)
 
-    # ---------- [오류 수정] 누락되었던 함수 정의 복원 ----------
     async def send_info(msg: str):
-        if not ws.closed: await ws.send_str(json.dumps({"type": "info", "text": msg}, ensure_ascii=False))
+        if ws.closed: return 
+        try: await ws.send_str(json.dumps({"type": "info", "text": msg}, ensure_ascii=False))
+        except: pass
     async def send_ack(msg: str):
-        if not ws.closed: await ws.send_str(json.dumps({"type": "ack", "text": msg}, ensure_ascii=False))
+        if ws.closed: return 
+        try: await ws.send_str(json.dumps({"type": "ack", "text": msg}, ensure_ascii=False))
+        except: pass
     async def send_config():
-        if not ws.closed: await ws.send_str(json.dumps({"type": "config", "data": client_config}, ensure_ascii=False))
-    # ---------- [수정 완료] ----------
+        if ws.closed: return 
+        try: await ws.send_str(json.dumps({"type": "config", "data": client_config}, ensure_ascii=False))
+        except: pass
 
     async def _send_single_sentence(text: str):
         text = text.strip()
         if not text or ws.closed: return
 
+        # Gemini 교정 로직 추가
         corrected_text = await correct_with_gemini(text, list(gemini_context_history))
-        gemini_context_history.append(corrected_text)
+        gemini_context_history.append(corrected_text) # 교정된 텍스트를 컨텍스트에 추가
 
         trans_cfg = client_config.get("translation", {})
         engine_name, target_langs = trans_cfg.get("engine"), trans_cfg.get("target_langs", [])
         translations = []
         if engine_name and target_langs and engine_name in TRANSLATORS:
             translator = TRANSLATORS[engine_name]
+            # 수정: Gemini로 교정된 텍스트를 번역에 사용
             tasks = [translator.translate(corrected_text, lang) for lang in target_langs]
             if tasks: translations = await asyncio.gather(*tasks)
         
+        # 수정: 응답 메시지에 교정된 텍스트와 번역된 텍스트 포함
         response = {"type": "stt", "text": corrected_text, "translations": translations}
         try:
             await ws.send_str(json.dumps(response, ensure_ascii=False))
@@ -356,7 +369,8 @@ async def ws_handler(request: web.Request):
             whisper_prompt = " ".join(whisper_context_deque)
             
             transcribe_opts = client_whisper_opts.copy()
-            transcribe_opts.pop('initial_prompt', None)
+            # **수정: transcribe_opts에서 initial_prompt를 제거하여 중복 전달 방지**
+            transcribe_opts.pop('initial_prompt', None) 
 
             segments, _ = model.transcribe(f32, initial_prompt=whisper_prompt, **transcribe_opts)
             
@@ -370,11 +384,22 @@ async def ws_handler(request: web.Request):
             await asyncio.sleep(0.5)
             now = loop.time()
             if (now - last_audio_time > flush_timeout) and (collector.collected or transcribe_buffer or sentence_buffer):
-                if collector.collected:
-                    chunk = collector._finalize()
-                    if chunk: transcribe_buffer.extend(chunk)
-                await process_transcription_buffer(is_final=True)
-                last_audio_time = now
+                # Critical Section: 이중 체크로 경쟁 조건 방지
+                async with processing_lock:
+                    if (now - last_audio_time > flush_timeout) and (collector.collected or transcribe_buffer or sentence_buffer):
+                        print(f"[{log_id}] Silence detected. Flushing all buffers...")
+                        
+                        if collector.collected:
+                            chunk = collector._finalize()
+                            if chunk: transcribe_buffer.extend(chunk)
+
+                        await process_transcription_buffer(is_final=True)
+                        # send_stt 호출 후 sentence_buffer가 남아있을 수 있으므로 다시 체크하여 최종 플러시
+                        if sentence_buffer: # sentence_buffer에 남아있는 내용이 있다면 최종 플러시
+                            await send_stt("", is_final_flush=True)
+
+                        last_audio_time = now
+
 
     await send_info("connected.")
     watcher_task = asyncio.create_task(silence_watcher())
@@ -399,18 +424,73 @@ async def ws_handler(request: web.Request):
                 except: continue
                 if data.get("type") == "get_config": await send_config()
                 elif data.get("type") == "config":
-                    # ... config logic ...
-                    pass
-            elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED): break
+                    opts = data.get("options") or {}
+                    persist = bool(data.get("persist", False))
+                    deep_update(client_config, opts)
+                    
+                    if "whisper" in opts: client_whisper_opts.update(client_config["whisper"])
+                    if "vad" in opts:
+                        vad_cfg = client_config["vad"]
+                        silero = StreamingSileroVAD(window_ms=vad_cfg["window_ms"], device=SILERO_DEVICE)
+                        VAD_ON, VAD_OFF = float(vad_cfg.get("threshold_on")), float(vad_cfg.get("threshold_off"))
+                        collector = UtterCollector(**client_config["vad"], frame_ms=FRAME_MS)
+                        flush_timeout = vad_cfg.get("flush_timeout", 1.4)
+                        logging.info(f"[{log_id}] VAD config updated.")
+                    # 28호에서 추가된 processing 설정 변경 로그
+                    if "processing" in opts:
+                        use_kss_updated = client_config.get("processing", {}).get("use_kss")
+                        logging.info(f"[{log_id}] Processing config updated: use_kss={use_kss_updated}")
+                    # 28호에서 추가된 translation 설정 변경 로그 (누락되어있어 추가)
+                    if "translation" in opts:
+                        engine_updated = client_config.get("translation", {}).get("engine")
+                        target_langs_updated = client_config.get("translation", {}).get("target_langs")
+                        logging.info(f"[{log_id}] Translation config updated: engine={engine_updated}, target_langs={target_langs_updated}")
+                    
+                    if persist:
+                        if user_id:
+                            save_path = os.path.join(USER_CONFIG_DIR, f"config_{user_id}.json")
+                            current_user_config = {}
+                            if os.path.exists(save_path):
+                                with open(save_path, "r", encoding="utf-8") as f:
+                                    current_user_config = json.load(f)
+                            deep_update(current_user_config, opts)
+                            with open(save_path, "w", encoding="utf-8") as f:
+                                json.dump(current_user_config, f, ensure_ascii=False, indent=2)
+                        else:
+                            global_cfg = load_global_config()
+                            deep_update(global_cfg, opts)
+                            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                                json.dump(global_cfg, f, ensure_ascii=False, indent=2)
+                        
+                        await send_ack("config applied & saved.")
+                    else:
+                        await send_ack("config applied (memory only).")
+
+            elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED):
+                break
+
     except Exception as e:
         logging.error(f"[{log_id}] WebSocket handler caught an exception: {e}", exc_info=True)
     finally:
         watcher_task.cancel()
-        try: await watcher_task
-        except asyncio.CancelledError: pass
-        if collector.collected: transcribe_buffer.extend(collector._finalize())
-        if len(transcribe_buffer) > BYTES_PER_FRAME: await process_transcription_buffer(is_final=True)
-        if sentence_buffer: await send_stt("", is_final_flush=True)
+        try:
+            await watcher_task
+        except asyncio.CancelledError:
+            pass
+
+        # 연결 종료 시 남은 버퍼 처리 (28호 로직 복원 및 29호 로직 병합)
+        if collector.collected:
+            chunk = collector._finalize()
+            if chunk: transcribe_buffer.extend(chunk)
+        
+        # transcribe_buffer에 데이터가 남아있으면 최종 전사 및 번역 처리
+        if len(transcribe_buffer) > BYTES_PER_FRAME:
+            await process_transcription_buffer(is_final=True)
+        
+        # sentence_buffer에 KSS로 분리되지 않은 최종 문장이 남아있으면 처리
+        if sentence_buffer:
+            await send_stt("", is_final_flush=True)
+
         print(f"[{log_id}] ws client disconnected")
         if not ws.closed: await ws.close(code=WSCloseCode.GOING_AWAY)
     return ws
@@ -424,7 +504,7 @@ async def cors_mw(request, handler):
     allowed_origins = { "http://localhost:8080", "http://127.0.0.1:8080", "https://asr.xenoglobal.co.kr", "https://asr.xenoglobal.co.kr:8448" }
     if origin in allowed_origins:
         resp.headers["Access-Control-Allow-Origin"], resp.headers["Vary"] = origin, "Origin"
-        resp.headers["Access-control-Allow-Methods"], resp.headers["Access-Control-Allow-Headers"] = "GET,POST,OPTIONS", "Content-Type"
+        resp.headers["Access-Control-Allow-Methods"], resp.headers["Access-Control-Allow-Headers"] = "GET,POST,OPTIONS", "Content-Type"
         resp.headers["Access-Control-Allow-Credentials"] = "true"
     return resp
 
