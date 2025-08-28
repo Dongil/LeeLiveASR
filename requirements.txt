@@ -1,9 +1,8 @@
 python-dotenv
-uvicorn[standard]
+uvicorn
 fastapi
 deepl
 google-cloud-translate
-noisereduce
 aiohttp
 faster-whisper
 kss

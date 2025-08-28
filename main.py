@@ -151,9 +151,9 @@ if __name__ == "__main__":
     try:
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.load_cert_chain(r"D:/AutoSet9/server/conf/xenoglobal.co.kr-fullchain.pem", r"D:/AutoSet9/server/conf/newkey.pem")
-        print("\n[server] Server is now fully ready and listening on wss://0.0.0.0:8000")
-        web.run_app(app, host="0.0.0.0", port=8000, ssl_context=ssl_ctx, print=None)
+        print("\n[server] Server is now fully ready and listening on wss://0.0.0.0:8001")
+        web.run_app(app, host="0.0.0.0", port=8001, ssl_context=ssl_ctx, print=None)
     except FileNotFoundError:
         print("\n[경고] SSL 인증서 파일을 찾을 수 없습니다. SSL 없이 서버를 시작합니다.")
-        print("[server] Server is now fully ready and listening on ws://0.0.0.0:8000")
-        web.run_app(app, host="0.0.0.0", port=8000, print=None)
+        print("[server] Server is now fully ready and listening on ws://0.0.0.0:8001")
+        web.run_app(app, host="0.0.0.0", port=8001, print=None)
