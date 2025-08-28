@@ -28,8 +28,8 @@
   },
   "model": {
     "name": "large-v3",
-    "device": "cpu",
-    "compute_type": "int8"
+    "device": "cuda",
+    "compute_type": "float16"
   },
   "translation": {
     "engine": "",
